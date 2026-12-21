@@ -28,7 +28,7 @@
   let audioCtx = null;
   let nextAudioTime = 0;
   let rendering = false;
-  let pendingBuffer = null;
+  const frameQueue = [];
   let reconnectTimer = null;
   let sessionTerminated = false;
   let enteredPin = "";
@@ -39,9 +39,8 @@
     if (rendering) return;
     rendering = true;
     try {
-      while (pendingBuffer !== null && !sessionTerminated) {
-        const buf = pendingBuffer;
-        pendingBuffer = null;
+      while (frameQueue.length > 0 && !sessionTerminated) {
+        const buf = frameQueue.shift();
 
         const hdr = new DataView(buf, 0, 8);
         const fullW = hdr.getUint16(0, true);
@@ -78,7 +77,7 @@
     } catch (_) {
     } finally {
       rendering = false;
-      if (pendingBuffer !== null && !sessionTerminated) {
+      if (frameQueue.length > 0 && !sessionTerminated) {
         processPendingFrames();
       }
     }
@@ -422,7 +421,7 @@
 
       const now = audioCtx.currentTime;
       if (nextAudioTime < now || nextAudioTime > now + 0.25) {
-        nextAudioTime = now + 0.03;
+        nextAudioTime = now + 0.04;
       }
       src.start(nextAudioTime);
       nextAudioTime += buf.duration;
@@ -471,12 +470,13 @@
     wsStream.binaryType = "arraybuffer";
 
     wsStream.onopen = () => {
+      frameQueue.length = 0;
       connectAudio();
     };
 
     wsStream.onmessage = (ev) => {
       if (sessionTerminated || !(ev.data instanceof ArrayBuffer) || ev.data.byteLength <= 8) return;
-      pendingBuffer = ev.data;
+      frameQueue.push(ev.data);
       if (!rendering) {
         processPendingFrames();
       }

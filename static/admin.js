@@ -402,18 +402,39 @@
     }
   });
 
+  function renderUpdateButton(updateInfo) {
+    const updateDownloadBtn = document.getElementById("btn-update-download");
+    const updateTargetVer = document.getElementById("update-target-ver");
+    if (!updateDownloadBtn) return;
+    if (updateInfo && updateInfo.update_available) {
+      updateDownloadBtn.classList.remove("hidden");
+      if (updateTargetVer && updateInfo.latest_version) {
+        updateTargetVer.textContent = `v${updateInfo.latest_version}`;
+      }
+      const targetUrl = updateInfo.download_url || updateInfo.release_url || "https://github.com/marco996/OpenDeskCast/releases/latest";
+      updateDownloadBtn.href = targetUrl;
+      updateDownloadBtn.title = (currentLang === "it" ? "Scarica aggiornamento " : "Download update ") + (updateInfo.latest_version ? `v${updateInfo.latest_version}` : "");
+    } else {
+      updateDownloadBtn.classList.add("hidden");
+    }
+  }
+
   setInterval(async () => {
     try {
-      fetch("/api/heartbeat", { method: "POST" }).catch(() => {});
       const port = window.location.port || "8765";
-      const res = await fetch(`/api/status?port=${port}`);
+      const res = await fetch(`/api/heartbeat?port=${port}`, { method: "POST" });
       if (!res.ok) return;
       const data = await res.json();
+      const prevCount = lastCount;
       updateViewersBadge(data.connected_viewers || 0);
+      if ((prevCount === 0 && lastCount > 0) || (prevCount > 0 && lastCount === 0)) {
+        loadStatus();
+        return;
+      }
 
       const newPin = data.session_pin || "----";
       const newBase = data.base_url || `http://127.0.0.1:${port}`;
-      const primaryUrl = (data.urls && data.urls[0]) || `http://127.0.0.1:${port}`;
+      const primaryUrl = data.primary_url || `http://127.0.0.1:${port}`;
 
       if (newPin !== lastPin || newBase !== lastBaseIpUrl) {
         lastPin = newPin;
@@ -426,6 +447,9 @@
       if (qrImage.getAttribute("data-url") !== primaryUrl) {
         qrImage.src = `/api/qr.svg?url=${encodeURIComponent(primaryUrl)}`;
         qrImage.setAttribute("data-url", primaryUrl);
+      }
+      if (data.update_info) {
+        renderUpdateButton(data.update_info);
       }
     } catch (_) {}
   }, 2000);

@@ -5,6 +5,7 @@ import asyncio
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -37,6 +38,20 @@ def _clean_subprocess_env() -> dict[str, str]:
     else:
         env.pop("LD_LIBRARY_PATH", None)
     return env
+
+
+def _create_low_latency_socket(host: str, port: int) -> socket.socket | None:
+    """Create a TCP listening socket with TCP_NODELAY enabled so accepted WebSocket clients inherit it."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.bind((host, port))
+        sock.listen(128)
+        sock.setblocking(False)
+        return sock
+    except Exception:
+        return None
 
 
 def _is_opendeskcast_already_running(port: int) -> bool:
@@ -210,9 +225,18 @@ def main() -> None:
 
         threading.Thread(target=_launch_window, daemon=True).start()
 
+    listen_sock = _create_low_latency_socket(args.host, args.port)
     try:
-        uvi_server.run()
+        if listen_sock is not None:
+            uvi_server.run(sockets=[listen_sock])
+        else:
+            uvi_server.run()
     finally:
+        if listen_sock is not None:
+            try:
+                listen_sock.close()
+            except Exception:
+                pass
         try:
             asyncio.run(srv.cleanup_all())
         except Exception:

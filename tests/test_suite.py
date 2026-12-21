@@ -191,5 +191,43 @@ class TestMobilePinAndWayland(unittest.TestCase):
         self.assertIs(wsc, WaylandScreenCast.get())
 
 
+class TestLowLatencyNetworkOptimizations(unittest.TestCase):
+    def test_status_never_blocks_on_network_update_check(self):
+        client = TestClient(app)
+        with patch("urllib.request.urlopen", side_effect=AssertionError("Must not block on /api/status")):
+            res = client.get("/api/status")
+            self.assertEqual(res.status_code, 200)
+            self.assertIn("update_info", res.json())
+
+    def test_heartbeat_returns_cached_session_fields(self):
+        client = TestClient(app)
+        res = client.post("/api/heartbeat?port=8765")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertTrue(data["ok"])
+        self.assertIn("session_pin", data)
+        self.assertIn("base_url", data)
+        self.assertIn("primary_url", data)
+        self.assertIn("update_info", data)
+
+    def test_ipv4_scoring_prefers_real_lan_over_virtual_adapters(self):
+        from app.server import _score_ipv4
+        ips = ["100.88.1.2", "192.168.56.1", "172.24.16.1", "192.168.1.42"]
+        ips.sort(key=lambda ip: _score_ipv4(ip, "192.168.1.42"))
+        self.assertEqual(ips[0], "192.168.1.42")
+        self.assertEqual(ips[-1], "100.88.1.2")
+
+    def test_client_uses_ordered_frame_queue_and_server_uses_adaptive_flow(self):
+        client_js = (ROOT / "static" / "client.js").read_text(encoding="utf-8")
+        self.assertIn("const frameQueue = [];", client_js)
+        self.assertIn("frameQueue.shift()", client_js)
+        server_py = (ROOT / "app" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("max_in_flight = 2", server_py)
+        self.assertIn("TCP_NODELAY", server_py)
+        from app.audio import CHUNK_FRAMES, CHUNK_BYTES
+        self.assertEqual(CHUNK_FRAMES, 1920)
+        self.assertEqual(CHUNK_BYTES, 3840)
+
+
 if __name__ == "__main__":
     unittest.main()

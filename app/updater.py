@@ -54,6 +54,21 @@ def pick_os_asset(assets: list[dict[str, Any]], platform: str = sys.platform) ->
     return None
 
 
+def get_cached_update_info(current_version: str) -> dict[str, Any]:
+    """Return cached update info immediately without ever blocking on network I/O."""
+    if _cached_update_info is not None:
+        return _cached_update_info
+    return {
+        "checked": False,
+        "current_version": current_version,
+        "latest_version": None,
+        "update_available": False,
+        "release_url": GITHUB_LATEST_URL,
+        "download_url": GITHUB_LATEST_URL,
+        "release_name": "",
+    }
+
+
 def check_for_updates(current_version: str, force: bool = False) -> dict[str, Any]:
     global _cached_update_info, _cached_update_time
 
@@ -80,7 +95,7 @@ def check_for_updates(current_version: str, force: bool = False) -> dict[str, An
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=3.5) as resp:
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8"))
                 tag_name = (data.get("tag_name") or "").strip()

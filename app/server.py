@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import asdict, dataclass, field
+import ipaddress
 import os
 from pathlib import Path
 import secrets
@@ -27,7 +29,7 @@ from app.capture import (
     list_monitors,
 )
 from app.qr_svg import generate_qr_matrix, generate_qr_svg
-from app.updater import check_for_updates
+from app.updater import check_for_updates, get_cached_update_info
 
 enable_dpi_awareness()
 
@@ -134,11 +136,11 @@ _close_timer_task: asyncio.Task[None] | None = None
 
 @app.on_event("startup")
 async def startup_event() -> None:
-    async def _warm_update_cache() -> None:
-        await asyncio.sleep(1.0)
+    async def _warm_caches() -> None:
+        await asyncio.to_thread(get_local_ipv4_addresses, True)
         await asyncio.to_thread(check_for_updates, APP_VERSION)
 
-    asyncio.create_task(_warm_update_cache())
+    asyncio.create_task(_warm_caches())
 
 
 @app.middleware("http")
@@ -177,31 +179,95 @@ def _cancel_pending_close_timer() -> None:
         _close_timer_task = None
 
 
-def get_local_ipv4_addresses() -> list[str]:
-    """Discover all active LAN / Wi-Fi / USB-tethering IPv4 addresses of this PC."""
-    ips: list[str] = []
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("8.8.8.8", 80))
-            primary_ip = s.getsockname()[0]
-            if primary_ip and not primary_ip.startswith("127."):
-                ips.append(primary_ip)
-    except Exception:
-        pass
+_ip_cache: list[str] = []
+_ip_cache_ts: float = 0.0
+_IP_CACHE_TTL_SEC = 10.0
 
+
+def _score_ipv4(ip: str, default_route_ip: str | None) -> tuple[int, int]:
+    """Rank LAN IPv4 addresses so real Wi-Fi/Ethernet subnets win over virtual/VPN adapters."""
     try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
-            ip = str(info[4][0])
-            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
-                if ip not in ips:
-                    ips.append(ip)
+        addr = ipaddress.IPv4Address(ip)
     except Exception:
-        pass
+        return (99, 99)
+
+    is_default = 0 if ip == default_route_ip else 1
+    if ip.startswith("192.168.56.") or ip.startswith("192.168.137."):
+        # VirtualBox Host-Only / Windows ICS virtual adapter
+        return (4, is_default)
+    if ip.startswith("192.168."):
+        return (0, is_default)
+    if ip.startswith("10."):
+        return (1, is_default)
+    if addr in ipaddress.IPv4Network("172.16.0.0/12"):
+        # Often WSL2 / Docker / Hyper-V, unless it is the active default route
+        return (1 if is_default == 0 else 3, is_default)
+    if addr in ipaddress.IPv4Network("100.64.0.0/10"):
+        # CGNAT / Tailscale / WireGuard overlays
+        return (5, is_default)
+    return (2, is_default)
+
+
+def get_local_ipv4_addresses(force_refresh: bool = False) -> list[str]:
+    """Discover active LAN / Wi-Fi / USB-tethering IPv4 addresses quickly without blocking on DNS."""
+    global _ip_cache, _ip_cache_ts
+    now = time.monotonic()
+    if not force_refresh and _ip_cache and (now - _ip_cache_ts) < _IP_CACHE_TTL_SEC:
+        return list(_ip_cache)
+
+    ips: list[str] = []
+    default_route_ip: str | None = None
+
+    # Instant kernel routing table probes via UDP connect (zero packets sent, zero DNS)
+    for idx, probe_target in enumerate(("8.8.8.8", "192.168.1.1", "10.0.0.1", "172.16.0.1")):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((probe_target, 80))
+                cand = s.getsockname()[0]
+                if cand and not cand.startswith("127.") and not cand.startswith("169.254."):
+                    if idx == 0 and default_route_ip is None:
+                        default_route_ip = cand
+                    if cand not in ips:
+                        ips.append(cand)
+        except Exception:
+            pass
+
+    # Only fall back to hostname resolution if UDP routing probes found no LAN address
+    if not ips:
+        try:
+            hostname = socket.gethostname()
+            for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+                ip = str(info[4][0])
+                if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                    if ip not in ips:
+                        ips.append(ip)
+        except Exception:
+            pass
 
     if not ips:
         ips.append("127.0.0.1")
+    else:
+        ips.sort(key=lambda ip: _score_ipv4(ip, default_route_ip))
+
+    _ip_cache = list(ips)
+    _ip_cache_ts = now
     return ips
+
+
+def _enable_tcp_nodelay(ws: WebSocket) -> None:
+    """Disable Nagle's algorithm (TCP_NODELAY) on the underlying WebSocket transport if accessible."""
+    try:
+        transport = getattr(ws, "_transport", None)
+        if transport is None:
+            send_fn = getattr(ws, "_send", None)
+            owner = getattr(send_fn, "__self__", None)
+            transport = getattr(owner, "transport", None)
+        if transport is not None:
+            sock = transport.get_extra_info("socket")
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
 
 
 async def disconnect_all_viewers(reason: str = "SESSION_TERMINATED") -> None:
@@ -251,7 +317,7 @@ def api_status(request: Request, port: int = Query(default=DEFAULT_PORT)) -> dic
         "has_virtual_audio_driver": audio_streamer.device_manager.has_virtual_cable(),
         "settings": asdict(host_state),
         "connected_viewers": viewers_count,
-        "update_info": check_for_updates(APP_VERSION),
+        "update_info": get_cached_update_info(APP_VERSION),
     }
 
 
@@ -375,10 +441,22 @@ def api_verify_pin(req: PinVerifyRequest) -> dict[str, Any]:
 
 
 @app.post("/api/heartbeat")
-def api_heartbeat(request: Request) -> dict[str, Any]:
+def api_heartbeat(request: Request, port: int = Query(default=DEFAULT_PORT)) -> dict[str, Any]:
     _require_localhost(request)
     _cancel_pending_close_timer()
-    return {"ok": True, "connected_viewers": len(active_viewers)}
+    ips = get_local_ipv4_addresses()
+    tok = host_state.session_token
+    base_url = f"http://{ips[0]}:{port}"
+    return {
+        "ok": True,
+        "connected_viewers": len(active_viewers),
+        "session_pin": host_state.session_pin,
+        "base_url": base_url,
+        "primary_url": f"{base_url}/?t={tok}",
+        "os_platform": sys.platform,
+        "macos_screen_permission": has_macos_screen_capture_permission(),
+        "update_info": get_cached_update_info(APP_VERSION),
+    }
 
 
 @app.post("/api/window-closed")
@@ -433,10 +511,12 @@ def api_qr_png(request: Request, url: str = Query(..., min_length=1, max_length=
 @app.websocket("/ws/stream")
 async def ws_stream(ws: WebSocket, t: str | None = Query(default=None)) -> None:
     """
-    Authenticated Passive HDMI-like Viewer WebSocket with adaptive client-paced flow control.
-    Prevents TCP bufferbloat on slower tablets while maintaining 60 FPS on fast devices.
+    Authenticated Passive HDMI-like Viewer WebSocket with pipelined flow control and adaptive bitrate.
+    Uses max_in_flight=2 with true backpressure (preventing TCP bufferbloat on congested Wi-Fi)
+    and dynamically scales JPEG quality to keep end-to-end latency low across all network types.
     """
     await ws.accept()
+    _enable_tcp_nodelay(ws)
     if not _is_valid_token(t) or host_state.lock_new_viewers:
         await ws.close(code=4003, reason="UNAUTHORIZED")
         return
@@ -446,21 +526,32 @@ async def ws_stream(ws: WebSocket, t: str | None = Query(default=None)) -> None:
         host_state.audio_device_id = "cast"
         audio_streamer.set_destination("cast")
         host_state.version += 1
-    capturer = ScreenCapturer(keyframe_interval=0.5)
+    capturer = ScreenCapturer(keyframe_interval=8.0)
     seen_version = -1
-    credits = 1
-    credit_event = asyncio.Event()
-    credit_event.set()
+
+    max_in_flight = 2
+    in_flight = 0
+    sent_timestamps: deque[float] = deque()
+    ema_rtt = 0.0
+    adaptive_quality = float(host_state.quality)
+    last_target_quality = host_state.quality
+    slot_event = asyncio.Event()
+    slot_event.set()
 
     async def _ack_reader() -> None:
-        nonlocal credits
+        nonlocal in_flight, ema_rtt
         try:
             while True:
                 msg = await ws.receive()
                 if msg.get("type") == "websocket.disconnect":
                     break
-                credits = 1
-                credit_event.set()
+                now_ack = time.monotonic()
+                if sent_timestamps:
+                    rtt = max(0.001, now_ack - sent_timestamps.popleft())
+                    ema_rtt = rtt if ema_rtt <= 0.0 else (0.7 * ema_rtt + 0.3 * rtt)
+                in_flight = max(0, in_flight - 1)
+                if in_flight < max_in_flight:
+                    slot_event.set()
         except Exception:
             pass
 
@@ -469,12 +560,21 @@ async def ws_stream(ws: WebSocket, t: str | None = Query(default=None)) -> None:
 
     try:
         while True:
-            if credits <= 0:
-                credit_event.clear()
+            if host_state.quality != last_target_quality:
+                last_target_quality = host_state.quality
+                adaptive_quality = float(host_state.quality)
+
+            # True backpressure: wait until the viewer finishes decoding an in-flight frame
+            if in_flight >= max_in_flight:
+                slot_event.clear()
                 try:
-                    await asyncio.wait_for(credit_event.wait(), timeout=0.08)
+                    await asyncio.wait_for(slot_event.wait(), timeout=0.5)
                 except asyncio.TimeoutError:
-                    credits = 1
+                    # Link is genuinely congested: drop quality sharply and allow 1 probe slot
+                    adaptive_quality = max(35.0, min(adaptive_quality, float(host_state.quality)) - 15.0)
+                    in_flight = max(0, max_in_flight - 1)
+                    if sent_timestamps:
+                        sent_timestamps.popleft()
 
             t_start = time.monotonic()
             force_next = seen_version != host_state.version
@@ -489,7 +589,8 @@ async def ws_stream(ws: WebSocket, t: str | None = Query(default=None)) -> None:
                             scale=host_state.scale,
                         )
                         if black_packet:
-                            credits -= 1
+                            in_flight += 1
+                            sent_timestamps.append(time.monotonic())
                             await ws.send_bytes(black_packet)
                     except Exception:
                         pass
@@ -501,12 +602,26 @@ async def ws_stream(ws: WebSocket, t: str | None = Query(default=None)) -> None:
                     black_sent = False
                     force_next = True
 
+            interval = 1.0 / float(max(5, host_state.fps))
+            # Adapt JPEG quality smoothly based on real measured client RTT
+            min_q = float(min(35, host_state.quality))
+            if host_state.quality >= 100 or ema_rtt <= interval * 1.15:
+                adaptive_quality = min(float(host_state.quality), adaptive_quality + 3.0)
+            elif ema_rtt > interval * 1.5:
+                adaptive_quality = max(min_q, adaptive_quality - 8.0)
+
+            effective_quality = int(round(adaptive_quality))
+            effective_scale = float(host_state.scale)
+            # Extreme congestion guard: temporarily reduce resolution on 4K/HiDPI over weak 2.4GHz Wi-Fi
+            if adaptive_quality <= 40.0 and ema_rtt > 0.18 and effective_scale > 0.75:
+                effective_scale = 0.75
+
             try:
                 packet = await asyncio.to_thread(
                     capturer.encode_frame,
                     monitor_id=host_state.monitor_id,
-                    quality=host_state.quality,
-                    scale=host_state.scale,
+                    quality=effective_quality,
+                    scale=effective_scale,
                     force=force_next,
                     draw_cursor=host_state.draw_cursor,
                 )
@@ -514,10 +629,14 @@ async def ws_stream(ws: WebSocket, t: str | None = Query(default=None)) -> None:
                 packet = None
 
             if packet is not None:
-                credits -= 1
+                t_send = time.monotonic()
+                in_flight += 1
+                sent_timestamps.append(t_send)
                 await ws.send_bytes(packet)
+                send_dur = time.monotonic() - t_send
+                if send_dur > interval * 0.75 and host_state.quality < 100:
+                    adaptive_quality = max(min_q, adaptive_quality - 10.0)
 
-            interval = 1.0 / float(max(5, host_state.fps))
             elapsed = time.monotonic() - t_start
             sleep_sec = max(0.002, interval - elapsed)
             await asyncio.sleep(sleep_sec)
@@ -537,16 +656,23 @@ async def ws_stream(ws: WebSocket, t: str | None = Query(default=None)) -> None:
 @app.websocket("/ws/audio")
 async def ws_audio(ws: WebSocket, t: str | None = Query(default=None)) -> None:
     await ws.accept()
+    _enable_tcp_nodelay(ws)
     if not _is_valid_token(t) or host_state.lock_new_viewers:
         await ws.close(code=4003, reason="UNAUTHORIZED")
         return
 
     active_audio_ws.add(ws)
-    queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=16)
+    queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=8)
     audio_streamer.add_subscriber(queue, audio_enabled=host_state.audio_enabled)
     try:
         while True:
             chunk = await queue.get()
+            # Drain stale audio chunks if network briefly stalled so audio stays synced with video
+            while queue.qsize() > 1:
+                try:
+                    chunk = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
             if host_state.audio_enabled and audio_streamer.destination == "cast":
                 await ws.send_bytes(chunk)
     except WebSocketDisconnect:

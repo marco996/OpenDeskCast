@@ -258,6 +258,8 @@ exit 0
             ("app/capture.py", 0o644),
             ("app/wayland_capture.py", 0o644),
             ("app/audio.py", 0o644),
+            ("app/updater.py", 0o644),
+            ("app/qr_svg.py", 0o644),
         ):
             src_f = ROOT / extra_rel
             if src_f.is_file():

@@ -373,7 +373,7 @@ def _draw_cursor_on_dc(mem_dc: int, offset_left: int, offset_top: int) -> None:
 class ScreenCapturer:
     """Ultra-low-latency Win32 GDI / Linux Wayland PipeWire & X11 / macOS screen capturer with delta bounding-box encoding."""
 
-    def __init__(self, keyframe_interval: float = 0.5) -> None:
+    def __init__(self, keyframe_interval: float = 8.0) -> None:
         enable_dpi_awareness()
         self.keyframe_interval = float(keyframe_interval)
         self._last_monitor_id: int | None = None
@@ -556,7 +556,7 @@ class ScreenCapturer:
             or self._last_monitor_id != mon["id"]
             or self._prev_bgr is None
             or self._prev_bgr.shape != bgr.shape
-            or (now - self._last_full_time) >= 2.0
+            or (now - self._last_full_time) >= max(4.0, self.keyframe_interval)
         )
 
         patch_x = 0

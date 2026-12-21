@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+from xml.sax.saxutils import escape as xml_escape
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT / "dist"
@@ -48,7 +49,7 @@ def generate_wxs(version: str, wxs_path: Path) -> None:
         '           Scope="perUser">',
         '    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />',
         '    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />',
-        f'    <Icon Id="AppIcon" SourceFile="{str((ROOT / "opendeskcast.ico").resolve())}" />',
+        f'    <Icon Id="AppIcon" SourceFile="{xml_escape(str((ROOT / "opendeskcast.ico").resolve()))}" />',
         '    <Property Id="ARPPRODUCTICON" Value="AppIcon" />',
         '    <StandardDirectory Id="LocalAppDataFolder">',
         '      <Directory Id="ProgramsFolder" Name="Programs">',
@@ -96,7 +97,7 @@ def generate_wxs(version: str, wxs_path: Path) -> None:
             fid = f"F_{file_counter}_{sanitize_id(f)}"
             component_ids.append(cid)
             fpath = curr_fs_path / f
-            src = str(fpath.resolve())
+            src = xml_escape(str(fpath.resolve()))
             if f == "OpenDeskCast.exe" and rel_path == "":
                 exe_file_id = fid
             lines.append(f'{indent}<Component Id="{cid}" Directory="{curr_id}">')
@@ -106,7 +107,7 @@ def generate_wxs(version: str, wxs_path: Path) -> None:
         for d in sorted(subdirs):
             child_rel = d if not rel_path else f"{rel_path}/{d}"
             child_id = rel_dirs[child_rel]
-            lines.append(f'{indent}<Directory Id="{child_id}" Name="{d}">')
+            lines.append(f'{indent}<Directory Id="{child_id}" Name="{xml_escape(d)}">')
             write_dir(child_rel, indent + "  ")
             lines.append(f'{indent}</Directory>')
 

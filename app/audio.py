@@ -16,8 +16,8 @@ import numpy as np
 
 SAMPLE_RATE = 48000
 CHANNELS = 1
-CHUNK_FRAMES = 960  # 20ms a 48kHz
-CHUNK_BYTES = CHUNK_FRAMES * 2  # 1920 bytes (16-bit mono)
+CHUNK_FRAMES = 1920  # 40ms a 48kHz (halves Wi-Fi packet overhead vs 20ms)
+CHUNK_BYTES = CHUNK_FRAMES * 2  # 3840 bytes (16-bit mono)
 
 # Windows Core Audio WASAPI COM definitions
 if sys.platform == "win32":
@@ -562,7 +562,7 @@ class _WasapiLoopbackWorker(threading.Thread):
         silence = b"\x00" * CHUNK_BYTES
         while not self.stop_event.is_set():
             self.callback(silence)
-            time.sleep(0.02)
+            time.sleep(0.04)
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -592,7 +592,7 @@ class _SubprocessAudioWorker(threading.Thread):
                     break
                 chunk = self.proc.stdout.read(CHUNK_BYTES)
                 if not chunk:
-                    time.sleep(0.02)
+                    time.sleep(0.04)
                     self.callback(b"\x00" * CHUNK_BYTES)
                     continue
                 self.callback(chunk)
@@ -600,7 +600,7 @@ class _SubprocessAudioWorker(threading.Thread):
             silence = b"\x00" * CHUNK_BYTES
             while not self.stop_event.is_set():
                 self.callback(silence)
-                time.sleep(0.02)
+                time.sleep(0.04)
         finally:
             if self.proc:
                 try:
